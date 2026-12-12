@@ -113,6 +113,9 @@ const Perm = PermissionsBitField.Flags;
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  // Discord only allows 2 channel name/topic edits per 10 minutes. Fail straight away instead of
+  // silently waiting up to 10 minutes (which made buttons hang on "thinking..." and then fail).
+  rest: { rejectOnRateLimit: (d) => d.method === 'PATCH' && /^\/channels\/[^/]+$/.test(d.route) },
 });
 
 let readyDone = false;
@@ -238,6 +241,41 @@ function buildTopic({ ownerId, claimerId, ref, type }) {
     .join(' | ');
 }
 
+/*
+ * Who claimed a ticket is NOT stored in the topic any more (topic edits are limited to 2 per 10 minutes).
+ * It is kept in memory and shown on the ticket's greeting message ("Claimed By"), which the bot reads back
+ * after a restart, so claims survive restarts and redeploys.
+ */
+const claims = new Map(); // channelId -> claimer user id, or null
+
+function claimerFromGreeting(msg) {
+  const raw = JSON.stringify((msg.components ?? []).map((c) => (typeof c.toJSON === 'function' ? c.toJSON() : c)));
+  if (!raw.includes('Claimed By:')) return undefined; // not a greeting made by this version
+  return raw.match(/Claimed By:\*\* <@(\d+)>/)?.[1] || null;
+}
+
+// topic data (owner, ref, type) + the current claimer
+async function ticketInfo(channel) {
+  const t = parseTopic(channel.topic);
+  if (!claims.has(channel.id)) {
+    let claimer = t.claimerId || null; // tickets from older versions kept it in the topic
+    try {
+      const first = (await channel.messages.fetch({ after: channel.id, limit: 1 })).first();
+      if (first && first.author.id === client.user.id) {
+        const fromGreeting = claimerFromGreeting(first);
+        if (fromGreeting !== undefined) claimer = fromGreeting;
+      }
+    } catch {
+      /* keep what the topic said */
+    }
+    if (!claims.has(channel.id)) claims.set(channel.id, claimer);
+  }
+  t.claimerId = claims.get(channel.id);
+  return t;
+}
+
+const setClaimer = (channelId, userId) => claims.set(channelId, userId);
+
 const isTicketChannel = (ch) => ch?.type === ChannelType.GuildText && ch.name?.startsWith('ticket-');
 
 function isStaff(member) {
@@ -311,7 +349,7 @@ function buildGreeting({ ownerId, ownerTag, cat, ref, openedAt, claimerId }) {
 // Updates "Claimed By" on the greeting (the first message in the ticket). Best effort.
 async function refreshGreeting(channel) {
   try {
-    const t = parseTopic(channel.topic);
+    const t = await ticketInfo(channel);
     const cat = CATEGORIES[t.type];
     if (!cat || !t.ownerId || !t.ref) return; // tickets made by the old version have no greeting data
     const first = (await channel.messages.fetch({ after: channel.id, limit: 1 })).first();
@@ -506,7 +544,7 @@ client.on('messageCreate', async (message) => {
     }
 
     if (!isTicketChannel(message.channel)) return;
-    const t = parseTopic(message.channel.topic);
+    const t = await ticketInfo(message.channel);
 
     if (TICKET_COMMANDS.has(command)) {
       const denied = commandDenied(message.member, command, t);
@@ -527,7 +565,7 @@ async function runTicketCommand(message, command, args, t, reply) {
   // ---------------- !unclaim ----------------
   if (command === 'unclaim') {
     if (!t.claimerId) return reply('Not Claimed', 'This ticket is not currently claimed.');
-    await channel.setTopic(buildTopic({ ...t, claimerId: null }));
+    setClaimer(channel.id, null);
     await channel.send(
       v2(
         notice(
@@ -544,7 +582,19 @@ async function runTicketCommand(message, command, args, t, reply) {
   if (command === 'rename') {
     const newName = args.join('-').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 90);
     if (!newName) return reply('Invalid Name', 'Please provide a valid name. Example: `!rename resolved-issue`');
-    await channel.setName(`ticket-${newName}`);
+    try {
+      await channel.setName(`ticket-${newName}`);
+    } catch (err) {
+      if (err.name === 'RateLimitError' || err.timeToReset) {
+        const mins = Math.max(1, Math.ceil((err.timeToReset || 600_000) / 60_000));
+        return reply(
+          'Slow Down',
+          `Discord only allows a channel to be renamed twice every 10 minutes. Try again in about ${mins} minute${mins === 1 ? '' : 's'}.`,
+          COLOR.warning,
+        );
+      }
+      throw err;
+    }
     return channel.send(v2(notice('Ticket Renamed', `Channel renamed to **ticket-${newName}** by ${message.author}.`, COLOR.success)));
   }
 
@@ -713,7 +763,7 @@ client.on('interactionCreate', async (interaction) => {
       (interaction.customId.startsWith('pts_accept_') || interaction.customId.startsWith('pts_decline_'))
     ) {
       const [, action, userId] = interaction.customId.split('_');
-      const t = parseTopic(interaction.channel.topic);
+      const t = await ticketInfo(interaction.channel);
       if (interaction.user.id !== (t.ownerId || t.claimerId)) {
         return interaction.reply(
           v2Eph(notice('Not Allowed', 'Only the person who opened this ticket can respond to permission to speak requests.', COLOR.danger)),
@@ -754,8 +804,10 @@ client.on('interactionCreate', async (interaction) => {
       if (!isStaff(interaction.member)) {
         return interaction.reply(v2Eph(notice('Missing Permission', 'Only staff can claim tickets.', COLOR.danger)));
       }
-      const t = parseTopic(interaction.channel.topic);
-      if (t.claimerId) {
+      const t = await ticketInfo(interaction.channel);
+      const current = claims.get(interaction.channel.id); // re-checked so two staff cannot claim at once
+      if (current) {
+        t.claimerId = current;
         return interaction.reply(
           v2Eph(
             notice('Already Claimed', `This ticket is already claimed by <@${t.claimerId}>. It must be unclaimed with \`!unclaim\` first.`, COLOR.danger),
@@ -767,9 +819,8 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply(v2Eph(notice('Not Allowed', 'You cannot claim your own ticket.', COLOR.danger)));
       }
 
-      await interaction.deferReply();
-      await interaction.channel.setTopic(buildTopic({ ...t, ownerId, claimerId: interaction.user.id }));
-      await interaction.editReply(
+      setClaimer(interaction.channel.id, interaction.user.id);
+      await interaction.reply(
         v2(
           notice(
             'Ticket Claimed',
@@ -967,7 +1018,7 @@ async function handleTicketClosure(context, targetUserId, reason) {
       await channel.send(closingCard);
     }
 
-    const t = parseTopic(channel.topic);
+    const t = await ticketInfo(channel);
     const cat = CATEGORIES[t.type];
     const messages = await fetchAllMessages(channel);
 
@@ -1024,6 +1075,7 @@ async function handleTicketClosure(context, targetUserId, reason) {
       channel
         .delete(`Ticket closed by ${closer.tag}`)
         .then(() => {
+          claims.delete(channel.id);
           delete pts[channel.id];
           savePts();
         })
