@@ -61,6 +61,8 @@ const cfg = {
   logChannelId: env('TICKET_LOG_CHANNEL_ID'), // optional: closed tickets + transcripts are posted here
   // roles that skip permission to speak (one ID, or several separated by commas)
   ptsBypassRoleIds: [...new Set(env('PTS_BYPASS_ROLE_ID').match(/\d{17,20}/g) || [])],
+  // who answers PTS requests: "claimer" (default) or "opener"
+  ptsApprover: env('PTS_APPROVER').toLowerCase() === 'opener' ? 'opener' : 'claimer',
 };
 
 const COLOR = {
@@ -379,7 +381,8 @@ async function refreshGreeting(channel) {
  * While a ticket is CLAIMED, only these people can talk freely:
  *   the claimer, the ticket opener, anyone added with !add, anyone granted PTS,
  *   and anyone with a PTS bypass role (PTS_BYPASS_ROLE_ID in .env).
- * Anyone else has their message removed and a PTS request is sent to the ticket opener (Accept / Decline).
+ * Anyone else has their message removed and a PTS request is sent to the claimer (Accept / Decline).
+ * Only the claimer can answer it, not the opener and not Administrators. PTS_APPROVER=opener in .env swaps that.
  * Declined = they cannot request again until someone uses !grantpts (or !stoppts to reset them).
  * Saved to data/pts.json so it survives restarts.
  */
@@ -411,7 +414,11 @@ function ptsFor(channelId) {
 const without = (arr, id) => arr.filter((x) => x !== id);
 const hasBypass = (member) => Boolean(member) && cfg.ptsBypassRoleIds.some((id) => member.roles.cache.has(id));
 
-// claimer, Administrator or PTS bypass role can use !grantpts / !stoppts (only the ticket opener answers requests)
+// the only person who can press Accept / Decline on a PTS request
+const ptsApproverId = (t) => (cfg.ptsApprover === 'opener' ? t.ownerId : t.claimerId);
+const ptsApproverText = () => (cfg.ptsApprover === 'opener' ? 'the person who opened this ticket' : 'the staff member who claimed this ticket');
+
+// claimer, Administrator or PTS bypass role can use !grantpts / !stoppts
 function canManagePts(member, t) {
   if (!member) return false;
   return member.id === t.claimerId || member.permissions.has(Perm.Administrator) || hasBypass(member);
@@ -432,7 +439,7 @@ function mayTalk(message, t) {
   return (pts[message.channel.id]?.granted || []).includes(id);
 }
 
-function buildPtsRequest(userId, ownerId, content) {
+function buildPtsRequest(userId, approverId, content) {
   const said = String(content || '').replace(/\s+/g, ' ').trim().slice(0, 300) || '*No text (attachment or sticker)*';
   const c = new ContainerBuilder()
     .setAccentColor(COLOR.warning)
@@ -450,8 +457,8 @@ function buildPtsRequest(userId, ownerId, content) {
         new ButtonBuilder().setCustomId(`pts_decline_${userId}`).setLabel('Decline').setStyle(ButtonStyle.Danger),
       ),
     )
-    .addTextDisplayComponents(text('-# Only the person who opened this ticket can respond to this request.'));
-  return [text(`<@${ownerId}>`), c];
+    .addTextDisplayComponents(text(`-# Only ${ptsApproverText()} can respond to this request.`));
+  return [text(`<@${approverId}>`), c];
 }
 
 const declinedNoticeAt = new Map();
@@ -485,7 +492,7 @@ async function handlePtsViolation(message, t) {
   if (s.pending[uid]) return;
 
   s.pending[uid] = 'sending';
-  const askId = t.ownerId || t.claimerId; // the ticket opener answers PTS requests
+  const askId = ptsApproverId(t) || t.claimerId;
   const req = await message.channel
     .send({
       components: buildPtsRequest(uid, askId, message.content),
@@ -764,9 +771,15 @@ client.on('interactionCreate', async (interaction) => {
     ) {
       const [, action, userId] = interaction.customId.split('_');
       const t = await ticketInfo(interaction.channel);
-      if (interaction.user.id !== (t.ownerId || t.claimerId)) {
+      const approverId = ptsApproverId(t);
+      if (!approverId) {
         return interaction.reply(
-          v2Eph(notice('Not Allowed', 'Only the person who opened this ticket can respond to permission to speak requests.', COLOR.danger)),
+          v2Eph(notice('Ticket Not Claimed', 'Nobody has claimed this ticket, so everyone can speak. Whoever claims it can answer this request.', COLOR.warning)),
+        );
+      }
+      if (interaction.user.id !== approverId) {
+        return interaction.reply(
+          v2Eph(notice('Not Allowed', `Only ${ptsApproverText()} (<@${approverId}>) can respond to permission to speak requests.`, COLOR.danger)),
         );
       }
       const s = ptsFor(interaction.channel.id);
